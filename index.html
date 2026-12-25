@@ -160,6 +160,32 @@ nav#nav{border-right:1px solid var(--rule);padding:18px 16px 40px;overflow-y:aut
 .ans h3{margin:0 0 8px;font-size:17px}
 .ans .why{margin:12px 0 0}
 .done{padding:40px max(3vw,16px)}
+.holdbox{display:flex;gap:16px;align-items:flex-start;border:2px solid var(--amb);background:color-mix(in srgb,var(--amb) 12%,var(--bg));border-radius:14px;padding:16px 18px;margin-bottom:16px}
+.holdbox[hidden]{display:none}
+.res-hold{margin-top:20px;margin-bottom:0}
+.hold-ic{width:44px;height:44px;flex:none;border-radius:50%;background:var(--amb);display:flex;align-items:center;justify-content:center;gap:4px}
+.hold-ic span{width:7px;height:7px;border-radius:50%;background:#fff;animation:hop 1s infinite ease-in-out}
+.hold-ic span:nth-child(2){animation-delay:.15s}.hold-ic span:nth-child(3){animation-delay:.3s}
+@keyframes hop{0%,80%,100%{transform:translateY(0);opacity:.6}40%{transform:translateY(-6px);opacity:1}}
+.hold-body{flex:1 1 auto}.hold-body b{font-size:18px}.hold-body p{margin:4px 0 10px}.hold-body small{color:var(--mute)}
+.hsteps{list-style:none;display:flex;flex-wrap:wrap;gap:6px 0;margin:0 0 6px;padding:0}
+.hsteps li{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px;color:var(--mute)}
+.hsteps li:not(:last-child)::after{content:"";width:28px;height:3px;border-radius:2px;background:var(--rule);margin:0 8px}
+.hsteps li.hok:not(:last-child)::after{background:var(--okb)}
+.hsteps li i{width:22px;height:22px;border-radius:50%;border:3px solid var(--rule);display:grid;place-items:center;font-style:normal;font-size:12px;color:#fff;background:var(--bg)}
+.hsteps li.hok{color:var(--ink)}.hsteps li.hok i{background:var(--okb);border-color:var(--okb)}
+.hsteps li.hnow{color:var(--ink)}.hsteps li.hnow i{border-color:var(--amb);border-top-color:transparent;animation:spinr .8s linear infinite}
+@keyframes spinr{to{transform:rotate(360deg)}}
+.res.running{display:flex;align-items:center;gap:18px;border-color:var(--rule);background:var(--soft)}
+.res.running h2{font-size:19px;margin:0 0 10px}
+.rbody{flex:1 1 auto}
+.spin{position:relative;width:46px;height:46px;flex:none}
+.spin i{position:absolute;inset:0;border-radius:50%;border:4px solid transparent;border-top-color:var(--c,var(--u1));animation:spinr 1s linear infinite}
+.spin i:nth-child(2){inset:7px;border-top-color:var(--okb);animation-duration:1.4s;animation-direction:reverse}
+.spin i:nth-child(3){inset:14px;border-top-color:var(--amb);animation-duration:.8s}
+.shim{height:6px;border-radius:3px;background:var(--rule);overflow:hidden;max-width:360px}
+.shim i{display:block;height:100%;width:40%;border-radius:3px;background:var(--c,var(--u1));animation:slide 1.1s ease-in-out infinite}
+@keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
 </style>
 
 <script>
@@ -451,42 +477,150 @@ const IDB = {
   async clear() { try { const db = await this.open(); await new Promise(ok => { const tx = db.transaction('f', 'readwrite'); tx.objectStore('f').clear(); tx.oncomplete = ok; tx.onerror = ok; }); } catch (e) {} },
 };
 const filesReady = DIRECT ? Promise.resolve() : IDB.load();
+// Python runs in a background worker so the page never freezes.
+const WORKER_SRC = `
+let py = null, base = '';
+const files = new Map();
+const realFetch = self.fetch.bind(self);
+self.fetch = (input, init) => {
+  const u = typeof input === 'string' ? input : (input && input.url) || String(input);
+  if (base && u.startsWith(base)) {
+    const n = decodeURIComponent(u.slice(base.length).split(/[?#]/)[0]);
+    const b = files.get(n);
+    if (b) return Promise.resolve(new Response(b, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }));
+  }
+  return realFetch(input, init);
+};
+let queue = Promise.resolve();
+self.onmessage = (e) => { const m = e.data; queue = queue.then(() => handle(m)); };
+async function handle(m) {
+  try {
+    if (m.t === 'init') {
+      base = m.base;
+      for (const [k, v] of m.files) files.set(k, v);
+      postMessage({ t: 'stage', s: 'Python: starting 1/3', i: 1 });
+      importScripts(base + 'pyodide.js');
+      py = await loadPyodide({ indexURL: base });
+      postMessage({ t: 'stage', s: 'Python: loading pandas 2/3', i: 2 });
+      await py.loadPackage(['pandas']);
+      postMessage({ t: 'stage', s: 'Python: starting checker 3/3', i: 3 });
+      py.runPython(m.harness);
+      py.runPython('import pandas');
+      postMessage({ t: 'ok', id: m.id });
+    } else if (m.t === 'files') {
+      for (const [k, v] of m.files) files.set(k, v);
+      postMessage({ t: 'ok', id: m.id });
+    } else if (m.t === 'mpl') {
+      await py.loadPackage(['matplotlib']);
+      py.runPython('_mpl(); _close()');
+      postMessage({ t: 'ok', id: m.id });
+    } else if (m.t === 'judge') {
+      postMessage({ t: 'start', id: m.id });
+      const r = py.globals.get('judge')(m.payload);
+      postMessage({ t: 'ok', id: m.id, r });
+    }
+  } catch (err) {
+    postMessage({ t: 'err', id: m.id, msg: String((err && err.message) || err) });
+  }
+}`;
+const WK = { w: null, seq: 0, cb: new Map(), stage: null };
+function wkStart() {
+  const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+  const w = new Worker(url);
+  w.onmessage = e => {
+    const m = e.data;
+    if (m.t === 'stage') { if (WK.stage) WK.stage(m.s, m.i); return; }
+    const c = WK.cb.get(m.id); if (!c) return;
+    if (m.t === 'start') { if (c.start) c.start(); return; }
+    WK.cb.delete(m.id);
+    m.t === 'err' ? c.no(new Error(m.msg)) : c.ok(m.r);
+  };
+  w.onerror = e => { for (const c of WK.cb.values()) c.no(new Error(e.message || 'worker error')); WK.cb.clear(); };
+  WK.w = w;
+}
+// ms: time limit. For a judge the clock starts only when the worker begins running the code (runMs),
+// so waiting behind another job (loading charts) never counts.
+function wkCall(msg, ms, runMs) {
+  return new Promise((ok, no) => {
+    const id = ++WK.seq;
+    let timer = ms ? setTimeout(() => { WK.cb.delete(id); no(new Error('TIMEOUT')); }, ms) : null;
+    const start = runMs ? () => { clearTimeout(timer); timer = setTimeout(() => { WK.cb.delete(id); no(new Error('TIMEOUT')); }, runMs); } : null;
+    WK.cb.set(id, { start, ok: r => { clearTimeout(timer); ok(r); }, no: e => { clearTimeout(timer); no(e); } });
+    WK.w.postMessage({ ...msg, id });
+  });
+}
+function wkKill() {
+  if (WK.w) WK.w.terminate();
+  WK.w = null; WK.cb.clear();
+  PY.py = null; PY.p = null; PY.mpl = null; PY.judge = null; PY.stage = 0; PY.charts = 'none';
+}
+/* "Hold up" card: shows each setup step live */
+function holdNeeded(q) {
+  if (!q || q.lang !== 'py' || q.kind === 'predict' || PY.need || PY.fail) return false;
+  if (!PY.py) return !!PY.p;
+  return q.check === 'plot' && PY.charts === 'loading';
+}
+function holdHTML(q, waiting) {
+  const st = PY.py ? 4 : (PY.stage || 1);
+  const steps = [['Python', 1], ['pandas', 2], ['Checker', 3]];
+  const li = (label, state) => `<li class="${state}"><i>${state === 'hok' ? '✓' : ''}</i>${label}</li>`;
+  let items = steps.map(([l, i]) => li(l, st > i ? 'hok' : (st === i ? 'hnow' : ''))).join('');
+  const plot = q.check === 'plot';
+  if (plot) items += li('Charts', PY.charts === 'ready' ? 'hok' : (PY.py ? 'hnow' : ''));
+  const since = Math.round((Date.now() - ((PY.py && plot ? PY.tc : PY.t0) || Date.now())) / 1000);
+  const what = PY.py ? 'the chart library' : 'Python';
+  return `<div class="hold-ic" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div class="hold-body"><b>Hold up, we're setting up ${what}</b>
+    <p>${waiting ? 'Your answer is saved and will be checked automatically as soon as it is ready.' : (q.kind === 'fill' ? 'You can fill the blanks now: they are checked against the accepted answers even before Python is ready.' : 'You can start typing. Your code will run as soon as setup finishes. The first visit downloads about 40 MB (charts add about 24 MB); after that it is quick.')}</p>
+    <ol class="hsteps">${items}</ol><small>${since}s · usually under ${PY.py ? 20 : 15} seconds</small></div>`;
+}
+function updateHold() {
+  const q = cur && byId[cur];
+  const need = holdNeeded(q);
+  document.querySelectorAll('.holdbox').forEach(el => {
+    if (!need) { el.hidden = true; return; }
+    el.hidden = false; el.innerHTML = holdHTML(q, el.dataset.waiting === '1');
+  });
+}
+setInterval(() => { if (document.querySelector('.holdbox:not([hidden])')) updateHold(); }, 1000);
 function loadPy() {
   if (PY.p) return PY.p;
   PY.p = filesReady.then(() => {
     if (!coreOK()) { PY.need = true; pill('#pyPill', 'need', 'Python: set up once ›'); PY.p = null; const sb = document.getElementById('sbar'); if (sb) sb.hidden = false; return null; }
     PY.need = false;
     const t0 = Date.now(); let stage = 'Python: starting 1/3';
+    WK.stage = (s, i) => { stage = s; PY.stage = i; updateHold(); };
+    PY.stage = 1; PY.t0 = t0; updateHold();
     const tick = setInterval(() => pill('#pyPill', 'load', stage + ' · ' + Math.round((Date.now() - t0) / 1000) + 's'), 1000);
     pill('#pyPill', 'load', stage);
-    return withTimeout((async () => {
-      await loadScript(PYBASE + 'pyodide.js');
-      const py = await loadPyodide({ indexURL: PYBASE });
-      stage = 'Python: loading pandas 2/3';
-      await py.loadPackage(['pandas']);
-      stage = 'Python: starting checker 3/3';
-      py.runPython(HARNESS);
-      PY.py = py; PY.judge = py.globals.get('judge');
-      pill('#pyPill', 'ready', allOK() ? 'Python: ready' : 'Python: ready (charts need setup)');
-      return py;
-    })(), 180000, 'Python')
-      .catch(e => { PY.fail = true; pill('#pyPill', 'fail', 'Python: could not start ›'); console.error(e); return null; })
-      .finally(() => clearInterval(tick));
+    wkStart();
+    return wkCall({ t: 'init', base: PYBASE, harness: HARNESS, files: [...PY.files] }, 180000)
+      .then(() => {
+        PY.py = true; PY.stage = 4; updateHold();
+        PY.judge = (payload, ms) => wkCall({ t: 'judge', payload }, 300000, ms);
+        pill('#pyPill', 'ready', allOK() ? 'Python: ready' : 'Python: ready (charts need setup)');
+        return true;
+      })
+      .catch(e => { wkKill(); PY.fail = true; pill('#pyPill', 'fail', 'Python: could not start ›'); console.error(e); return null; })
+      .finally(() => { clearInterval(tick); updateHold(); });
   });
   return PY.p;
 }
-function loadMpl() {
+function loadMpl(quiet) {
   if (PY.mpl) return PY.mpl;
-  const p = loadPy().then(py => {
-    if (!py) return null;
-    if (!allOK()) { PY.mpl = null; pill('#pyPill', 'need', 'Charts: add the chart files ›'); return null; }
-    pill('#pyPill', 'load', 'Python: adding charts');
-    return withTimeout(py.loadPackage(['matplotlib']), 120000, 'matplotlib')
-      .then(() => { pill('#pyPill', 'ready', 'Python: ready'); return py; })
-      .catch(e => { pill('#pyPill', 'fail', 'Charts: could not start'); console.error(e); return null; });
+  const p = loadPy().then(ok => {
+    if (!ok) return null;
+    if (!allOK()) { pill('#pyPill', 'need', 'Charts: add the chart files ›'); return null; }
+    if (!quiet) pill('#pyPill', 'load', 'Python: adding charts');
+    PY.charts = 'loading'; PY.tc = Date.now(); updateHold();
+    return wkCall({ t: 'files', files: [...PY.files] })
+      .then(() => wkCall({ t: 'mpl' }, 120000))
+      .then(() => { PY.charts = 'ready'; if (PY.py) pill('#pyPill', 'ready', 'Python: ready'); return true; })
+      .catch(e => { PY.charts = 'none'; if (!quiet) pill('#pyPill', 'fail', 'Charts: could not start'); console.error(e); return null; })
+      .finally(updateHold);
   });
   PY.mpl = p;
-  p.then(py => { if (!py) PY.mpl = null; });
+  p.then(ok => { if (!ok) PY.mpl = null; });
   return p;
 }
 
@@ -632,7 +766,15 @@ async function judge(q, code, blanks) {
     const py = q.check === 'plot' ? await loadMpl() : await loadPy();
     if (py) {
       const setup = q.data ? PYDATA[q.data].setup : '';
-      const r = JSON.parse(PY.judge(JSON.stringify({ id: q.id, setup, check: q.check, code, refs: refsOf(q) })));
+      let r;
+      try { r = JSON.parse(await PY.judge(JSON.stringify({ id: q.id, setup, check: q.check, code, refs: refsOf(q) }), q.check === 'plot' ? 40000 : 20000)); }
+      catch (e) {
+        if (e.message === 'TIMEOUT') {
+          wkKill(); pill('#pyPill', 'load', 'Python: restarting'); loadPy();
+          return { ok: false, why: `Your code was still running after ${q.check === 'plot' ? 40 : 20} seconds, so it was stopped and Python restarted. Look for a loop that never ends, then try again.` };
+        }
+        throw e;
+      }
       if (allBlank && !r.ok && !r.err) r.ok = true;
       r.blankOk = blankOk; return r;
     }
@@ -724,6 +866,7 @@ function show(id, focus) {
   </section>
   <div class="body" style="--c:var(--u${u})">
     ${q.lang === 'py' ? `<div class="setupbar" id="sbar" ${PY.need || (q.check === 'plot' && PY.py && !allOK()) ? '' : 'hidden'}><span>${PY.need ? "Python isn't set up on this device yet." : 'Chart questions need the chart files too.'} Fill-in questions still work; to have written code run and checked, set it up once.</span><button class="btn go" type="button" data-setup>Set up Python</button></div>` : ''}
+    ${q.lang === 'py' && q.kind !== 'predict' ? '<div class="holdbox" id="hold" hidden></div>' : ''}
     ${dataBlock(q)}
     ${work}
     <div class="acts"><button class="btn go" id="run" type="button">${q.kind === 'predict' ? 'Check my output' : 'Run and check'}</button><span class="kbd">${q.kind === 'fill' ? 'Enter moves to the next blank' : 'Ctrl + Enter also runs'}</span></div>
@@ -732,6 +875,7 @@ function show(id, focus) {
   </div>`;
   renderNav();
   wire(q, focus);
+  updateHold();
   if (s.s === 'solved' && s.last) paintResult(q, s.last, true);
   window.scrollTo({ top: 0 });
 }
@@ -772,11 +916,25 @@ async function run(q) {
     if (!code.trim()) { $('#res').innerHTML = `<div class="res wait"><h2><span class="ic">!</span>Nothing to check yet</h2><p>${q.kind === 'predict' ? 'Type the output you expect.' : 'Type your code in the editor first.'}</p></div>`; return; }
   }
   btn.disabled = true;
-  const waitingPy = q.lang === 'py' && q.kind !== 'predict' && !PY.py && !PY.fail && !PY.need && !(blanks && blanksOf(q).every((a, i) => a.some(x => normBlank(x) === normBlank(blanks[i]))));
-  $('#res').innerHTML = `<div class="res wait"><h2><span class="ic">…</span>${waitingPy ? 'Waiting for Python to finish loading' : 'Running'}</h2>${waitingPy ? '<p>The first time, Python and pandas download (about 40 MB; charts add about 24 MB). After that your browser keeps them and every check is instant.</p>' : ''}</div>`;
+  const blanksMatch = blanks && blanksOf(q).every((a, i) => a.some(x => normBlank(x) === normBlank(blanks[i])));
+  const needPy = q.lang === 'py' && q.kind !== 'predict' && !PY.fail && !PY.need && !blanksMatch;
+  const waitingPy = needPy && (!PY.py || (q.check === 'plot' && PY.charts !== 'ready' && allOK()));
+  if (waitingPy) {
+    if (q.check === 'plot') loadMpl(); else loadPy();
+    $('#res').innerHTML = `<div class="holdbox res-hold" data-waiting="1"></div>`;
+    updateHold();
+    if (!holdNeeded(q)) $('#res').innerHTML = '';
+    await (q.check === 'plot' ? loadMpl() : loadPy());
+  }
+  const msgs = q.kind === 'predict' ? ['Checking your prediction…'] : q.lang === 'sql' ? ['Building the tables…', 'Running your query…', 'Comparing the result…'] : (q.check === 'plot' ? ['Running your code…', 'Drawing the chart…', 'Comparing with the question…'] : ['Running your code…', 'Reading the output…', 'Comparing with the answer…']);
+  $('#res').innerHTML = `<div class="res running"><div class="spin" aria-hidden="true"><i></i><i></i><i></i></div><div class="rbody"><h2 id="rmsg">${msgs[0]}</h2><div class="shim" aria-hidden="true"><i></i></div></div></div>`;
+  let mi = 0; const rot = setInterval(() => { const el = $('#rmsg'); if (el && msgs.length > 1) el.textContent = msgs[Math.min(++mi, msgs.length - 1)]; }, 650);
+  const t0 = performance.now();
   await new Promise(r => setTimeout(r, 30));
   let r;
   try { r = await judge(q, code, blanks); } catch (e) { r = { ok: false, why: 'Something went wrong while running: ' + e.message }; }
+  const left = 550 - (performance.now() - t0); if (left > 0) await new Promise(res => setTimeout(res, left));
+  clearInterval(rot);
   btn.disabled = false;
   if (r.blankOk) document.querySelectorAll('.blank').forEach((b, i) => b.classList.add(r.ok || r.blankOk[i] ? 'good' : 'wrong'));
   if (r.ok) { s.s = 'solved'; s.last = { ...r, img: null }; s.lastImg = !!r.img; }
